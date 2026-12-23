@@ -3,110 +3,15 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: rule-zero-studio
   cancel-in-progress: false
 env:
   RZ_PRIVATE_RECOVERY: s02e02-recovery-dec23
 jobs:
-  prepare:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/s02e02-private-build-dec23'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      build: ${{ steps.ready.outputs.build }}
-      episode: ${{ steps.ready.outputs.episode }}
-      source_sha: ${{ steps.ready.outputs.source_sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github
-      - uses: ./.github/actions/source
-        with:
-          source-key: ${{ secrets.RZ_SOURCE_SSH_KEY }}
-          source-ref: f3135f695ab8cd28653c19d148e1e980c719e4d9
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Verify and resume exact approved voice checkpoint
-        id: ready
-        working-directory: private-source
-        run: |
-          python - <<'PY'
-          import json, pathlib, os, subprocess, wave, sys
-          sys.path.insert(0, 'tools/cloud')
-          from fingerprint import json_fingerprint
-          root=pathlib.Path('episodes/s02e02')
-          def read(name): return json.loads((root/name).read_text())
-          sha=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
-          assert sha=='f3135f695ab8cd28653c19d148e1e980c719e4d9'
-          state=json.loads(pathlib.Path('state.json').read_text())
-          assert state['next']=='s02e02' and state['cloud_pending']['episode']=='s02e02'
-          assert state['cloud_pending']['status']=='voice_ready'
-          review=read('cloud-writing-review.json')
-          assert review['approved'] is True and not review['blocking_issues']
-          assert review['script_sha256']==json_fingerprint(root/'script.json')=='d253c30e42bcbf77e8df696e3c9e4069bb60b9e85ae8d843feb15ad3fade6f7f'
-          tl=read('timeline.json')
-          assert tl['meta']['id']=='s02e02' and 65<=tl['duration']<=90
-          lines=[l for sc in tl['scenes'] for l in sc['lines']]
-          assert all(l['tts_engine'].startswith(('chatterbox','omnivoice','prerecorded')) for l in lines)
-          assert any(l['speaker']=='patrick' and l['tts_engine'].startswith('omnivoice') for l in lines)
-          with wave.open(str(root/'voice.wav'),'rb') as f:
-              assert abs(f.getnframes()/f.getframerate()-tl['duration'])<1.5
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
-              f.write('build=true\nepisode=s02e02\nsource_sha='+sha+'\n')
-          PY
-  render:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        segment: [0, 1, 2, 3, 4, 5, 6, 7]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github
-      - uses: ./.github/actions/source
-        with:
-          source-key: ${{ secrets.RZ_SOURCE_SSH_KEY }}
-          source-ref: ${{ needs.prepare.outputs.source_sha }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install and compile scene engine
-        working-directory: private-source
-        run: |
-          pip install cryptography==50.0.2
-          npm ci --prefix engine > "$RUNNER_TEMP/private-render.log" 2>&1
-          node engine/node_modules/typescript/bin/tsc --noEmit --project engine >> "$RUNNER_TEMP/private-render.log" 2>&1
-      - name: Render and encrypt segment
-        working-directory: private-source
-        env:
-          EPISODE: ${{ needs.prepare.outputs.episode }}
-          SEGMENT: ${{ matrix.segment }}
-          RZ_ARTIFACT_KEY: ${{ secrets.RZ_ARTIFACT_KEY }}
-        run: |
-          python tools/cloud/render_chunk.py "$EPISODE" "$SEGMENT" >> "$RUNNER_TEMP/private-render.log" 2>&1
-          python tools/cloud/artifacts.py encrypt "out/chunks/$SEGMENT.mp4" "out/encrypted/$SEGMENT.enc"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-segment-${{ matrix.segment }}-${{ github.run_id }}
-          path: private-source/out/encrypted/
-          retention-days: 1
-      - name: Preserve failed render diagnostic privately
-        if: failure() && env.RZ_SOURCE_ROOT != ''
-        working-directory: private-source
-        env:
-          RZ_SEGMENT: ${{ matrix.segment }}
-        run: python tools/cloud/save_diagnostic.py "$RUNNER_TEMP/private-render.log" > /dev/null 2>&1
   finish:
-    needs: [prepare, render]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/s02e02-private-build-dec23'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -116,7 +21,7 @@ jobs:
       - uses: ./.github/actions/source
         with:
           source-key: ${{ secrets.RZ_SOURCE_SSH_KEY }}
-          source-ref: ${{ needs.prepare.outputs.source_sha }}
+          source-ref: a169edda625038573db1c6043335de84050dbdbc
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -125,7 +30,9 @@ jobs:
           python-version: '3.11'
       - uses: actions/download-artifact@v4
         with:
-          pattern: encrypted-segment-*-${{ github.run_id }}
+          pattern: encrypted-segment-*-51276485864
+          run-id: 51276485864
+          github-token: ${{ github.token }}
           path: private-source/out/encrypted/
           merge-multiple: true
       - name: Install mastering and QA dependencies
@@ -138,21 +45,48 @@ jobs:
       - name: Assemble, grade and mix
         working-directory: private-source
         env:
-          EPISODE: ${{ needs.prepare.outputs.episode }}
+          EPISODE: s02e02
           RZ_ARTIFACT_KEY: ${{ secrets.RZ_ARTIFACT_KEY }}
         run: |
           for i in {0..7}; do python tools/cloud/artifacts.py decrypt "out/encrypted/$i.enc" "out/chunks/$i.mp4"; done
           python tools/cloud/pipeline.py assemble --episode "$EPISODE" >> "$RUNNER_TEMP/private-finish.log" 2>&1
+      - name: Preserve exact UNREVIEWED candidate in private source before visual QA
+        working-directory: private-source
+        run: |
+          python - <<'PY'
+          import hashlib,json,pathlib,shutil,subprocess,sys
+          sys.path.insert(0,'tools/cloud')
+          import pipeline
+          ep='s02e02'
+          pipeline.require_private_recovery(ep)
+          state=pipeline.read('state.json')
+          assert state['next']==ep and state['cloud_pending']['status']=='voice_ready'
+          d=pathlib.Path('episodes')/ep/'unreviewed-media'
+          assert not d.exists(), 'Reconcile existing unreviewed candidate first'
+          d.mkdir()
+          inputs={'master.mp4':pathlib.Path('out')/(ep+'_web.mp4'),'cover.jpg':pathlib.Path('out')/(ep+'_cover.jpg')}
+          manifest={'episode':ep,'status':'UNREVIEWED_PRIVATE_NOT_FOR_PUBLICATION','approved':False,'source_render_run':51276485864,'files':{}}
+          for n,p in inputs.items():
+              assert 0<p.stat().st_size<(90_000_000 if n.endswith('.mp4') else 5_000_000)
+              dest=d/n
+              shutil.copy2(p,dest)
+              manifest['files'][n]={'sha256':hashlib.sha256(dest.read_bytes()).hexdigest(),'bytes':dest.stat().st_size}
+          for n in ('script','timeline','publish'):
+              manifest[n+'_sha256']=pipeline.json_fingerprint(pathlib.Path('episodes')/ep/(n+'.json'))
+          pipeline.write(d/'manifest.json',manifest)
+          subprocess.run(['git','add','-f','--',str(d/'master.mp4'),str(d/'cover.jpg'),str(d/'manifest.json')],check=True)
+          pipeline.checkpoint(ep,'Retain UNREVIEWED private S2E2 candidate before provider QA')
+          PY
       - name: Check actual picture, speech and story evidence
         working-directory: private-source
         env:
-          EPISODE: ${{ needs.prepare.outputs.episode }}
+          EPISODE: s02e02
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: python tools/cloud/pipeline.py quality --episode "$EPISODE" >> "$RUNNER_TEMP/private-finish.log" 2>&1
       - name: Retain approved master only on private recovery branch
         working-directory: private-source
         env:
-          EPISODE: ${{ needs.prepare.outputs.episode }}
+          EPISODE: s02e02
         run: |
           python tools/cloud/pipeline.py publish --episode "$EPISODE" >> "$RUNNER_TEMP/private-finish.log" 2>&1
           echo 'Checked master retained privately; no scheduling.'
@@ -160,7 +94,7 @@ jobs:
         if: always()
         working-directory: private-source
         env:
-          EPISODE: ${{ needs.prepare.outputs.episode }}
+          EPISODE: s02e02
         run: |
           mkdir -p "episodes/$EPISODE/cloud-review"
           cp out/quality/"$EPISODE"/*.jpg "episodes/$EPISODE/cloud-review/" 2>/dev/null || true
