@@ -1,49 +1,16 @@
-name: RULE ZERO cloud studio
+name: RULE ZERO private recovery
 on:
-  schedule:
-    - cron: '17 6,12 * * 1-5'
   workflow_dispatch:
-    inputs:
-      mode:
-        description: Verify connections, produce a checked preview, or publish the saved preview
-        type: choice
-        options: [verify, produce, publish-ready]
-        default: verify
-      publish:
-        description: Schedule a checked episode automatically
-        type: boolean
-        default: false
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: rule-zero-studio
   cancel-in-progress: false
+env:
+  RZ_PRIVATE_RECOVERY: s02e03-private-dec24
 jobs:
-  verify:
-    if: inputs.mode == 'verify'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github
-      - uses: ./.github/actions/source
-        with:
-          source-key: ${{ secrets.RZ_SOURCE_SSH_KEY }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install cryptography==50.0.2 pynacl==1.6.2
-      - name: Verify private connections without public output
-        working-directory: private-source
-        env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          RZ_OAUTH_KEY: ${{ secrets.RZ_OAUTH_KEY }}
-        run: |
-          python tools/cloud/preflight.py > "$RUNNER_TEMP/private-preflight.log" 2>&1
-          echo 'Free writer and intended YouTube brand verified.'
   prepare:
-    if: inputs.mode == 'produce' || github.event_name == 'schedule'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/s02e03-private-build-dec24'
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     outputs:
@@ -57,6 +24,7 @@ jobs:
       - uses: ./.github/actions/source
         with:
           source-key: ${{ secrets.RZ_SOURCE_SSH_KEY }}
+          source-ref: 934f6cf4b8a9971fd26330351d484b420545c7f1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -67,11 +35,8 @@ jobs:
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           RZ_OAUTH_KEY: ${{ secrets.RZ_OAUTH_KEY }}
-          SHOULD_PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
         run: |
-          ARGS=()
-          if [ "$SHOULD_PUBLISH" = true ]; then ARGS+=(--publish); fi
-          python tools/cloud/pipeline.py plan "${ARGS[@]}" > "$RUNNER_TEMP/private-produce.log" 2>&1
+          python tools/cloud/pipeline.py plan > "$RUNNER_TEMP/private-produce.log" 2>&1
       - name: Build Patrick with the established voice
         if: steps.plan.outputs.build == 'true'
         working-directory: private-source
@@ -202,23 +167,46 @@ jobs:
         run: |
           for i in {0..7}; do python tools/cloud/artifacts.py decrypt "out/encrypted/$i.enc" "out/chunks/$i.mp4"; done
           python tools/cloud/pipeline.py assemble --episode "$EPISODE" >> "$RUNNER_TEMP/private-finish.log" 2>&1
+      - name: Preserve exact UNREVIEWED candidate in private source before visual QA
+        working-directory: private-source
+        run: |
+          python - <<'PY'
+          import hashlib,json,os,pathlib,shutil,subprocess,sys
+          sys.path.insert(0,'tools/cloud')
+          import pipeline
+          ep='s02e03'
+          pipeline.require_private_recovery(ep)
+          state=pipeline.read('state.json')
+          assert state['next']==ep and state['cloud_pending']['status']=='voice_ready'
+          d=pathlib.Path('episodes')/ep/'unreviewed-media'
+          assert not d.exists(), 'Reconcile existing unreviewed candidate first'
+          d.mkdir()
+          inputs={'master.mp4':pathlib.Path('out')/(ep+'_web.mp4'),'cover.jpg':pathlib.Path('out')/(ep+'_cover.jpg')}
+          manifest={'episode':ep,'status':'UNREVIEWED_PRIVATE_NOT_FOR_PUBLICATION','approved':False,'source_render_run':int(os.environ['GITHUB_RUN_ID']),'files':{}}
+          for n,p in inputs.items():
+              assert 0<p.stat().st_size<(90_000_000 if n.endswith('.mp4') else 5_000_000)
+              dest=d/n
+              shutil.copy2(p,dest)
+              manifest['files'][n]={'sha256':hashlib.sha256(dest.read_bytes()).hexdigest(),'bytes':dest.stat().st_size}
+          for n in ('script','timeline','publish'):
+              manifest[n+'_sha256']=pipeline.json_fingerprint(pathlib.Path('episodes')/ep/(n+'.json'))
+          pipeline.write(d/'manifest.json',manifest)
+          subprocess.run(['git','add','-f','--',str(d/'master.mp4'),str(d/'cover.jpg'),str(d/'manifest.json')],check=True)
+          pipeline.checkpoint(ep,'Retain UNREVIEWED private S2E3 candidate before provider QA')
+          PY
       - name: Check actual picture, speech and story evidence
         working-directory: private-source
         env:
           EPISODE: ${{ needs.prepare.outputs.episode }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: python tools/cloud/pipeline.py quality --episode "$EPISODE" >> "$RUNNER_TEMP/private-finish.log" 2>&1
-      - name: Save approved media and optionally schedule
+      - name: Retain approved master only on private recovery branch
         working-directory: private-source
         env:
           EPISODE: ${{ needs.prepare.outputs.episode }}
-          RZ_OAUTH_KEY: ${{ secrets.RZ_OAUTH_KEY }}
-          SHOULD_PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
         run: |
-          ARGS=()
-          if [ "$SHOULD_PUBLISH" = true ]; then ARGS+=(--publish); fi
-          python tools/cloud/pipeline.py publish --episode "$EPISODE" "${ARGS[@]}" >> "$RUNNER_TEMP/private-finish.log" 2>&1
-          echo 'Checked episode saved. See the private source state for its release status.'
+          python tools/cloud/pipeline.py publish --episode "$EPISODE" >> "$RUNNER_TEMP/private-finish.log" 2>&1
+          echo 'Checked master retained privately; no scheduling.'
       - name: Preserve QA evidence privately
         if: always()
         working-directory: private-source
@@ -229,29 +217,3 @@ jobs:
           cp out/quality/"$EPISODE"/*.jpg "episodes/$EPISODE/cloud-review/" 2>/dev/null || true
           tail -c 6000 "$RUNNER_TEMP/private-finish.log" > "episodes/$EPISODE/cloud-finish.log" || true
           python tools/cloud/pipeline.py checkpoint --episode "$EPISODE" > /dev/null 2>&1 || true
-  publish_ready:
-    if: inputs.mode == 'publish-ready' && inputs.publish
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github
-      - uses: ./.github/actions/source
-        with:
-          source-key: ${{ secrets.RZ_SOURCE_SSH_KEY }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install cryptography==50.0.2 pynacl==1.6.2
-      - working-directory: private-source
-        env:
-          RZ_OAUTH_KEY: ${{ secrets.RZ_OAUTH_KEY }}
-        run: |
-          EPISODE=$(python -c "import json;print(json.load(open('state.json'))['next'])")
-          python tools/cloud/pipeline.py publish --episode "$EPISODE" --publish > "$RUNNER_TEMP/private-publish.log" 2>&1
-          echo 'Saved preview scheduled and verified.'
-      - name: Preserve failed scheduling diagnostic privately
-        if: failure() && env.RZ_SOURCE_ROOT != ''
-        working-directory: private-source
-        run: python tools/cloud/save_diagnostic.py "$RUNNER_TEMP/private-publish.log" > /dev/null 2>&1
