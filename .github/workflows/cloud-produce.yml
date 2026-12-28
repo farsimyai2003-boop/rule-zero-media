@@ -24,7 +24,7 @@ jobs:
       - uses: ./.github/actions/source
         with:
           source-key: ${{ secrets.RZ_SOURCE_SSH_KEY }}
-          source-ref: 5502aa4f3f526ec49591e4455e8ed05a0a4c2606
+          source-ref: 8f540cf764103ade29fb7fee6e6271a7c1b6416d
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
